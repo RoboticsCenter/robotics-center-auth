@@ -48,9 +48,11 @@ function trustedDetails(overrides?: { clientId?: string; redirectUri?: string })
   };
 }
 
-function authClient(options?: { details?: ReturnType<typeof trustedDetails> }) {
+function authClient(options?: { details?: ReturnType<typeof trustedDetails>; claims?: Record<string, unknown> | null }) {
+  const claims = options?.claims === undefined ? { sub: "test-user", email: "buyer@example.com", amr: [{ method: "password" }] } : options.claims;
   return {
     auth: {
+      getClaims: vi.fn().mockResolvedValue({ data: claims ? { claims } : null, error: null }),
       oauth: {
         getAuthorizationDetails: vi
           .fn()
@@ -199,5 +201,41 @@ describe("OAuth consent decision", () => {
       }),
     );
     expect(response.status).toBe(400);
+  });
+});
+
+
+describe("company mailboxes (lib/auth/company-session.ts)", () => {
+  beforeEach(() => {
+    vi.stubEnv("AUTH_ALLOWED_OAUTH_CLIENTS", JSON.stringify({ "website-preview": [callback] }));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  test("a company password session cannot approve: 403, and no authorization is read or approved", async () => {
+    const supabase = authClient({ claims: { sub: "u", email: "admin@roboticscenter.ai", amr: [{ method: "password" }] } });
+    mocks.createServerSupabaseClient.mockResolvedValue(supabase);
+    const response = await POST(request({ authorizationId: "authorization-id", decision: "approve", origin: "https://login-preview.example" }));
+    expect(response.status).toBe(403);
+    expect(supabase.auth.oauth.getAuthorizationDetails).not.toHaveBeenCalled();
+    expect(supabase.auth.oauth.approveAuthorization).not.toHaveBeenCalled();
+  });
+
+  test("a company email-link or Google session still approves", async () => {
+    for (const method of ["otp", "oauth"]) {
+      const supabase = authClient({ claims: { sub: "u", email: "theo@roboticscenter.ai", amr: [{ method }] } });
+      mocks.createServerSupabaseClient.mockResolvedValue(supabase);
+      const response = await POST(request({ authorizationId: "authorization-id", decision: "approve", origin: "https://login-preview.example" }));
+      expect(response.status).toBe(303);
+      expect(supabase.auth.oauth.approveAuthorization).toHaveBeenCalled();
+    }
+  });
+
+  test("no session at all: 401", async () => {
+    const supabase = authClient({ claims: null });
+    mocks.createServerSupabaseClient.mockResolvedValue(supabase);
+    const response = await POST(request({ authorizationId: "authorization-id", decision: "approve", origin: "https://login-preview.example" }));
+    expect(response.status).toBe(401);
   });
 });

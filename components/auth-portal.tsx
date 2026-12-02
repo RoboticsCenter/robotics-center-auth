@@ -16,8 +16,11 @@ import {
   signupConfirmationResendParams,
 } from "@/lib/auth/resend-confirmation";
 import { stashPortalReturn } from "@/lib/auth/return-cookie";
+import { COMPANY_PASSWORD_REFUSED, isCompanyEmail } from "@/lib/auth/company-session";
 
 type AuthMode = "signin" | "signup";
+
+class CompanyPasswordRefused extends Error {}
 type AuthAction = AuthMode | "resend";
 
 function authErrorMessage(error: unknown, action: AuthAction): string {
@@ -63,14 +66,17 @@ function authErrorMessage(error: unknown, action: AuthAction): string {
 export function AuthPortal({
   initialMode = "signin",
   returnTo = "/launcher",
+  companyPasswordRefused = false,
 }: {
   initialMode?: AuthMode;
   returnTo?: string;
+  /** The consent page signed out a company password session (lib/auth/company-session.ts). */
+  companyPasswordRefused?: boolean;
 }) {
   const [mode, setMode] = useState<AuthMode>(initialMode);
   const [showPassword, setShowPassword] = useState(false);
   const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState(companyPasswordRefused ? COMPANY_PASSWORD_REFUSED : "");
   const [busy, setBusy] = useState(false);
   const [signupSubmitted, setSignupSubmitted] = useState(false);
   const [signupEmail, setSignupEmail] = useState("");
@@ -127,6 +133,8 @@ export function AuthPortal({
       const data = new FormData(event.currentTarget);
       const email = String(data.get("email") ?? "").trim();
       const password = String(data.get("password") ?? "");
+      // Company mailboxes never use a password here (lib/auth/company-session.ts; the server enforces it).
+      if (isCompanyEmail(email)) throw new CompanyPasswordRefused();
       const supabase = createBrowserSupabaseClient();
 
       if (mode === "signin") {
@@ -165,7 +173,39 @@ export function AuthPortal({
         "If this email can be registered, you’ll receive a confirmation link. Check your inbox and spam folder, then open it in this browser within 10 minutes.",
       );
     } catch (caught) {
-      setError(authErrorMessage(caught, mode));
+      setError(caught instanceof CompanyPasswordRefused ? COMPANY_PASSWORD_REFUSED : authErrorMessage(caught, mode));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** The emailed sign-in link (one-time code flow): for anyone, and the way company addresses sign in. */
+  async function handleEmailLink(form: HTMLFormElement | null) {
+    if (busy || !form) return;
+    const email = String(new FormData(form).get("email") ?? "").trim();
+    if (!email) {
+      setError("Enter your email address first.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      stashPortalReturn(next);
+      const supabase = createBrowserSupabaseClient();
+      const { error: linkError } = await supabase.auth.signInWithOtp({
+        email,
+        options: {
+          emailRedirectTo: `${window.location.origin}/auth/callback`,
+          shouldCreateUser: false,
+        },
+      });
+      if (linkError) throw linkError;
+      setNotice(
+        "If this email has an account, a sign-in link is on the way. Open it in this browser.",
+      );
+    } catch (caught) {
+      setError(authErrorMessage(caught, "signin"));
     } finally {
       setBusy(false);
     }
@@ -391,6 +431,17 @@ export function AuthPortal({
                     ? "Check your email"
                     : "Create account"}
             </button>
+
+            {mode === "signin" ? (
+              <button
+                className="quiet-button email-link-button"
+                type="button"
+                disabled={busy || !isSupabaseConfigured()}
+                onClick={(event) => void handleEmailLink(event.currentTarget.form)}
+              >
+                Email me a sign-in link instead
+              </button>
+            ) : null}
 
             {notice ? (
               <div className="form-success" role="status" aria-live="polite">

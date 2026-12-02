@@ -3,6 +3,7 @@ import { AuthShell } from "@/components/auth-shell";
 import { ConsentCard } from "@/components/consent-card";
 import { ConsentActions } from "@/components/consent-actions";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { companySessionAllowed } from "@/lib/auth/company-session";
 import {
   isAllowedOAuthRedirectUrl,
   isAllowedOAuthRequest,
@@ -21,6 +22,17 @@ export default async function ConsentPage({ searchParams }: Props) {
   if (!claims?.claims) {
     redirect(
       `/?return_to=${encodeURIComponent(
+        `/oauth/consent?authorization_id=${authorizationId}`,
+      )}`,
+    );
+  }
+
+  // Before getAuthorizationDetails: for a client consented to before, that call itself issues the code.
+  // A company address signed in with a password is signed out and sent back to sign in another way.
+  if (!companySessionAllowed(claims.claims as Record<string, unknown>)) {
+    await supabase.auth.signOut({ scope: "local" });
+    redirect(
+      `/?reason=company_password&return_to=${encodeURIComponent(
         `/oauth/consent?authorization_id=${authorizationId}`,
       )}`,
     );

@@ -9,6 +9,7 @@ type Props = {
     redirect?: string | string[];
     return_to?: string | string[];
     source?: string | string[];
+    reason?: string | string[];
   }>;
 };
 
@@ -23,6 +24,7 @@ export default async function HomePage({ searchParams }: Props) {
     <AuthPortal
       initialMode={params.mode === "signup" ? "signup" : "signin"}
       returnTo={safePortalPath(params.return_to)}
+      companyPasswordRefused={params.reason === "company_password"}
     />
   );
 }

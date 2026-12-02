@@ -5,6 +5,7 @@ import {
   isAllowedOAuthRequest,
 } from "@/lib/auth/redirects";
 import { hasSameOrigin } from "@/lib/auth/request";
+import { COMPANY_PASSWORD_REFUSED, companySessionAllowed } from "@/lib/auth/company-session";
 
 export async function POST(request: Request) {
   if (!hasSameOrigin(request)) {
@@ -20,6 +21,14 @@ export async function POST(request: Request) {
 
   const responseHeaders = new Headers();
   const supabase = await createServerSupabaseClient(responseHeaders);
+  // Same rule as the consent page, checked again where the code is issued (lib/auth/company-session.ts).
+  const { data: session } = await supabase.auth.getClaims();
+  if (!session?.claims) {
+    return NextResponse.json({ error: "Sign in first" }, { status: 401, headers: responseHeaders });
+  }
+  if (!companySessionAllowed(session.claims as Record<string, unknown>)) {
+    return NextResponse.json({ error: COMPANY_PASSWORD_REFUSED }, { status: 403, headers: responseHeaders });
+  }
   const details =
     await supabase.auth.oauth.getAuthorizationDetails(authorizationId);
   if (

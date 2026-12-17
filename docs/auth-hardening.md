@@ -1,0 +1,99 @@
+# 门户注册加固：人机验证（Turnstile）+ 按 IP 限流
+
+写于 2026 Dec 17。适用于 my.roboticscenter.ai（本仓库）。开关：`CAPTCHA_AUTH_ENABLED`，默认关。
+
+## 背景
+
+2026 Dec 08–16 有人用脚本批量注册账号（euploading.com），用自己的域名收确认邮件，然后试探公司域名注册、改邮箱、对内部应用做 OAuth 授权。已上线：官网 #742（before-user-created hook 拒绝公司域名），另有改邮箱 trigger + 域名黑名单在做。本次在门户上补人机验证和按 IP 限流。
+
+## 为什么在应用层做，而不打开 Supabase 自带的 captcha
+
+Supabase 后台的 captcha（Authentication → Attack Protection）对整个 hynhx 项目生效。ERP 的员工登录链接、客户门户登录链接、服务端发 OTP、prod-monitor 密码登录都走同一个项目，且都不带 token，打开后会全部失败。所以：**不要打开 Supabase 的 captcha**。改为门户自己在服务端校验 Turnstile，校验通过后再调 Supabase。
+
+## 改了什么（开关打开后）
+
+| 入口 | 之前 | 之后 |
+|---|---|---|
+| 注册（`/` 的"Create account"） | 浏览器直接调 `supabase.auth.signUp` | 浏览器取 Turnstile token → `POST /api/auth/signup` → 服务端校验 token + 按 IP 限流 → 服务端调 `signUp` |
+| 重发确认邮件 | 浏览器直接调 `supabase.auth.resend` | `POST /api/auth/resend`，同上 |
+| 找回密码（`/forgot-password`） | 浏览器直接调 `resetPasswordForEmail` | `POST /api/auth/recover`，同上 |
+| 密码登录 | 浏览器直接调 `signInWithPassword` | **不变**，没有 captcha；按 IP 限流用 Supabase 自带的（见 (c)） |
+| Google 登录、改密码、OAuth 授权页 | — | 不变 |
+
+门户没有"修改邮箱"的入口。
+
+细节：
+
+- 每个接口每 IP 每 10 分钟 5 次，超出返回 429。计数在服务器实例内存里（门户没有自己的数据库），只能挡住打在同一个实例上的请求；跨实例的共享限流用 (b) 的 Vercel Firewall 规则。
+- 缺 token 或 token 无效返回 400；没配 `TURNSTILE_SECRET_KEY` 或连不上 Cloudflare 返回 503。宁可拒绝也不放行。
+- 只接受本站发起的请求（Origin 必须是门户自己），跨站 POST 返回 403。
+- 确认链接和重置链接照旧回到 `/auth/callback`。服务端调用同样走 PKCE，code verifier cookie 写在接口的响应里，所以在同一个浏览器里打开链接即可完成。
+- 开关关闭时：页面 HTML、CSP 头、浏览器发给 Supabase 的请求都和之前逐字节一致，三个接口返回 404。测试见 `tests/captcha-auth.test.tsx`，快照是改动前从 main 渲染的。
+- 开关打开时，CSP 会多放行 `https://challenges.cloudflare.com`：script-src、connect-src、frame-src 三项。CSP 在构建时生成，所以改开关后必须重新部署。
+
+## 这层防线挡不住什么（要知道）
+
+anon/publishable key 是公开的。脚本可以不经过门户，直接 POST `https://hynhxfggrgpuxdvtnvch.supabase.co/auth/v1/signup`、`/resend`、`/recover`，完全绕过这里的 captcha 和限流。门户的改动只能挡住通过门户页面和接口来的流量。
+
+要堵住直连，又不影响 ERP，可选方案是：门户服务端在 captcha 通过后签一张 `signup_ticket`（HMAC），放进 `user_metadata`，由 before-user-created hook 校验，没有票就拒绝。但有三类要放行：Google OAuth 新用户、ERP `portal-signup.service` 发 OTP 时建的用户（`shouldCreateUser`）、管理员 API 建的用户。这需要改 hook 的 SQL，不在本 PR 范围内，另行决定。在此之前，直连只能靠 Supabase 自带限流 (c) 和 hook 的域名拒绝兜底。
+
+## 早上的操作步骤（Stela）
+
+### (a) Cloudflare 建 Turnstile 站点
+
+1. Cloudflare dashboard → 左侧 **Turnstile** → **Add widget**。
+2. Widget name：`RC portal auth`。
+3. Hostnames：`my.roboticscenter.ai`（只加门户）。
+4. Widget mode：**Managed**。Pre-clearance：不开。
+5. 创建后记下 **Site Key** 和 **Secret Key**。Secret 只放进 Vercel，不要贴到聊天、邮件或代码里。
+
+### (b) Vercel Firewall 共享限流（门户项目）
+
+Vercel → 门户项目 → **Firewall** → **Configure** → **New Rule**：
+
+- Name：`auth POST per IP`
+- If：Request Path **starts with** `/api/auth/`，并且 Method **equals** `POST`
+- Then：**Rate Limit**，Fixed window，**60 秒 10 次**，按 **IP** 计，超出动作 **Deny**（返回 429）
+- 保存后点 **Review Changes → Publish**。
+
+如果当前套餐没有 Rate Limit 选项，跳过这一步；代码里的单实例限流仍然有效。
+
+### (c) Supabase 自带限流（整个 hynhx 项目，不需要改任何客户端）
+
+Supabase → hynhx → **Authentication → Rate Limits**。先看当前值；这些限额是按 IP 计、全项目共享的，所以先确认不会卡住 ERP：
+
+1. 先查 ERP 的正常量：Supabase → **Logs → Auth**，看最近 7 天 `/otp` 请求。员工都在办公室时，大家共用一个出口 IP，找出同一 IP 在任意 5 分钟内的最高请求数。
+2. 再按下表设置：
+
+| 项目 | 建议值 | 说明 |
+|---|---|---|
+| Sign-ups and sign-ins（每 5 分钟每 IP） | **20**；如果第 1 步看到的峰值超过 10，就设为峰值的 2 倍 | 默认 30。覆盖密码登录、注册、OTP 请求。门户密码登录在浏览器端，看到的是真实 IP，按 IP 限流就靠这一项。注意：门户的注册、重发、找回现在从 Vercel 服务器发起，共用 Vercel 出口 IP；正常每天只有几次，20 足够。 |
+| Token verifications（每 5 分钟每 IP） | 保持 30 | 点邮件链接、输入验证码。压低会误伤办公室。 |
+| Token refreshes（每 5 分钟每 IP） | 保持 150 | 压低会让正常用户掉线。 |
+| Emails sent（每小时，全项目） | 保持当前值 | 全项目总量，ERP 登录链接也算在内，不要调低。 |
+| Anonymous users | 保持当前 | 不使用匿名登录。 |
+
+3. 第二天看一眼 ERP prod-monitor 和员工登录有没有出现 429（`over_request_rate_limit`）。如果有，把 Sign-ups and sign-ins 调回 30。
+
+### (d) 门户 Vercel 环境变量
+
+先在 **Preview** 环境演练（用 Cloudflare 官方测试 key，永远通过）：
+
+| 变量 | Preview 值 | Production 值 |
+|---|---|---|
+| `TURNSTILE_SITE_KEY` | `1x00000000000000000000AA` | (a) 的 Site Key |
+| `TURNSTILE_SECRET_KEY` | `1x0000000000000000000000000000000AA` | (a) 的 Secret Key（勾选 Sensitive） |
+| `CAPTCHA_AUTH_ENABLED` | `true` | `true`（最后设） |
+
+三个变量都只在服务端读取，不需要 `NEXT_PUBLIC_`。但 CSP 是在构建时生成的，所以设完必须 **Redeploy**。
+
+### (e) 顺序
+
+1. 合并本 PR（开关关，线上不变）。
+2. 做 (a)。
+3. 在 Preview 设测试 key 和开关，Redeploy 一个 preview，走一遍：注册（外部邮箱）→ 收确认邮件 → 点链接登录 → 重发确认 → 找回密码 → 密码登录。浏览器 Console 不能有 CSP 报错。
+4. Production 设好 `TURNSTILE_SITE_KEY` 和 `TURNSTILE_SECRET_KEY`，再设 `CAPTCHA_AUTH_ENABLED=true`，Redeploy。
+5. 在 my.roboticscenter.ai 重复第 3 步的测试，并从 www.roboticscenter.ai 点"登录"走一遍统一登录。
+6. 做 (b)。
+7. 按 (c) 的第 1 步查完 ERP 的峰值后，再调 Supabase 限流。
+8. 回滚：把 `CAPTCHA_AUTH_ENABLED` 改为 `false` 后 Redeploy；或者在 Vercel 上直接 **Instant Rollback** 到上一个部署。Supabase 这边没有需要回滚的开关，因为根本没开。

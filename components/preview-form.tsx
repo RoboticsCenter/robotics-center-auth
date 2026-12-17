@@ -7,18 +7,26 @@ import { BackIcon, EyeIcon } from "@/components/icons";
 import { createBrowserSupabaseClient } from "@/lib/supabase/browser";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { stashPortalReturn } from "@/lib/auth/return-cookie";
+import { postAuthRoute } from "@/lib/auth/auth-route-client";
+import { useTurnstile } from "@/components/turnstile";
 
 type PreviewFormProps = {
   mode: "forgot" | "update";
   returnTo?: string;
+  /**
+   * Present only with CAPTCHA_AUTH_ENABLED (lib/auth/captcha.ts): the reset email is then requested
+   * through app/api/auth/recover with a Turnstile token. Absent: from the browser, as before.
+   */
+  captcha?: { siteKey: string | null };
 };
 
-export function PreviewForm({ mode, returnTo = "/launcher" }: PreviewFormProps) {
+export function PreviewForm({ mode, returnTo = "/launcher", captcha }: PreviewFormProps) {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const isForgot = mode === "forgot";
+  const turnstile = useTurnstile(isForgot ? captcha?.siteKey : null);
   // Server recovery pages validate this against the private origin allowlist.
   const next = returnTo;
 
@@ -33,12 +41,19 @@ export function PreviewForm({ mode, returnTo = "/launcher" }: PreviewFormProps) 
       const supabase = createBrowserSupabaseClient();
       if (isForgot) {
         stashPortalReturn(`/update-password?return_to=${encodeURIComponent(next)}`);
-        const { error: resetError } =
-          await supabase.auth.resetPasswordForEmail(
-            String(data.get("email") ?? "").trim(),
-            { redirectTo: `${window.location.origin}/auth/callback` },
-          );
-        if (resetError) throw resetError;
+        if (captcha) {
+          await postAuthRoute("/api/auth/recover", {
+            email: String(data.get("email") ?? "").trim(),
+            captchaToken: await turnstile.getToken(),
+          });
+        } else {
+          const { error: resetError } =
+            await supabase.auth.resetPasswordForEmail(
+              String(data.get("email") ?? "").trim(),
+              { redirectTo: `${window.location.origin}/auth/callback` },
+            );
+          if (resetError) throw resetError;
+        }
         setNotice(
           "Check your inbox and spam folder for a secure password reset link. Open it in this browser to continue.",
         );
@@ -131,6 +146,7 @@ export function PreviewForm({ mode, returnTo = "/launcher" }: PreviewFormProps) 
             </>
           )}
 
+          {turnstile.slot}
           <button
             className="primary-button"
             type="submit"

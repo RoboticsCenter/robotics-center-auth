@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { PreviewForm } from "@/components/preview-form";
 import { safeRecoveryReturnTarget } from "@/lib/auth/redirects";
+import { captchaFormProps } from "@/lib/auth/captcha";
 
 export const metadata: Metadata = {
   title: "Reset password",
@@ -16,6 +17,7 @@ export default async function ForgotPasswordPage({ searchParams }: Props) {
     <PreviewForm
       mode="forgot"
       returnTo={safeRecoveryReturnTarget(returnTo)}
+      {...captchaFormProps()}
     />
   );
 }

@@ -35,7 +35,12 @@ Supabase 后台的 captcha（Authentication → Attack Protection）对整个 hy
 
 anon/publishable key 是公开的。脚本可以不经过门户，直接 POST `https://hynhxfggrgpuxdvtnvch.supabase.co/auth/v1/signup`、`/resend`、`/recover`，完全绕过这里的 captcha 和限流。门户的改动只能挡住通过门户页面和接口来的流量。
 
-要堵住直连，又不影响 ERP，可选方案是：门户服务端在 captcha 通过后签一张 `signup_ticket`（HMAC），放进 `user_metadata`，由 before-user-created hook 校验，没有票就拒绝。但有三类要放行：Google OAuth 新用户、ERP `portal-signup.service` 发 OTP 时建的用户（`shouldCreateUser`）、管理员 API 建的用户。这需要改 hook 的 SQL，不在本 PR 范围内，另行决定。在此之前，直连只能靠 Supabase 自带限流 (c) 和 hook 的域名拒绝兜底。
+堵直连的办法是**注册票（signup_ticket）**，分两半：
+
+- **门户（本仓库，已做）**：`/api/auth/signup` 在 Turnstile 通过之后签一张票，放进 `user_metadata.signup_ticket`。格式写在 `lib/auth/signup-ticket.ts` 的注释里：`v1.<签发秒数>.<HMAC-SHA256 十六进制>`，HMAC 覆盖小写邮箱和签发时间，30 分钟内有效。密钥是服务端环境变量 `SIGNUP_TICKET_SECRET`。
+- **hook（staff-gate-fix 在做，扩展 #742 的 before-user-created hook）**：邮箱注册没有有效票就拒绝。Google OAuth 新用户、ERP `portal-signup.service` 发 OTP 时建的用户（`shouldCreateUser`）、管理员 API 建的用户要放行。hook 在数据库里（Vault）保存同一个 `SIGNUP_TICKET_SECRET`。
+
+**hook 开始强制之后，所有不经过门户 `/api/auth/signup` 的邮箱注册都会被拒**，包括门户开关关闭时浏览器直连的注册、官网自己的注册表单（统一登录关闭时才会出现）。所以 hook 必须在门户开关打开、`SIGNUP_TICKET_SECRET` 两边都配好之后才能强制，顺序见 (e)。
 
 ## 早上的操作步骤（Stela）
 
@@ -83,17 +88,21 @@ Supabase → hynhx → **Authentication → Rate Limits**。先看当前值；�
 |---|---|---|
 | `TURNSTILE_SITE_KEY` | `1x00000000000000000000AA` | (a) 的 Site Key |
 | `TURNSTILE_SECRET_KEY` | `1x0000000000000000000000000000000AA` | (a) 的 Secret Key（勾选 Sensitive） |
+| `SIGNUP_TICKET_SECRET` | 随便一串测试值 | 新生成的随机值（见下），勾选 Sensitive |
 | `CAPTCHA_AUTH_ENABLED` | `true` | `true`（最后设） |
 
-三个变量都只在服务端读取，不需要 `NEXT_PUBLIC_`。但 CSP 是在构建时生成的，所以设完必须 **Redeploy**。
+`SIGNUP_TICKET_SECRET` 在本机生成：`openssl rand -hex 32`。同一个值还要交给 hook 那边存进 Supabase Vault；两边不一致，所有注册都会被 hook 拒掉。不要贴到聊天、邮件或代码里。没设这个变量时，注册照常进行但不带票（日志里会有 `SIGNUP_TICKET_SECRET is not set`），hook 一旦强制就会拒绝。
+
+四个变量都只在服务端读取，不需要 `NEXT_PUBLIC_`。但 CSP 是在构建时生成的，所以设完必须 **Redeploy**。
 
 ### (e) 顺序
 
 1. 合并本 PR（开关关，线上不变）。
 2. 做 (a)。
 3. 在 Preview 设测试 key 和开关，Redeploy 一个 preview，走一遍：注册（外部邮箱）→ 收确认邮件 → 点链接登录 → 重发确认 → 找回密码 → 密码登录。浏览器 Console 不能有 CSP 报错。
-4. Production 设好 `TURNSTILE_SITE_KEY` 和 `TURNSTILE_SECRET_KEY`，再设 `CAPTCHA_AUTH_ENABLED=true`，Redeploy。
-5. 在 my.roboticscenter.ai 重复第 3 步的测试，并从 www.roboticscenter.ai 点"登录"走一遍统一登录。
+4. Production 设好 `TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET_KEY`、`SIGNUP_TICKET_SECRET`，再设 `CAPTCHA_AUTH_ENABLED=true`，Redeploy。
+5. 在 my.roboticscenter.ai 重复第 3 步的测试，并从 www.roboticscenter.ai 点"登录"走一遍统一登录。在 Supabase → Authentication → Users 里打开刚注册的测试账号，raw user metadata 里应该有 `signup_ticket`（以 `v1.` 开头）。
+5b. 再让 hook 开始校验注册票（staff-gate-fix 的 PR，同一个 `SIGNUP_TICKET_SECRET` 存进 Vault）。打开后再测：门户注册成功；Google 新用户登录成功；ERP 员工登录链接和客户门户登录链接成功。任何一项失败就关掉 hook 的校验。
 6. 做 (b)。
 7. 按 (c) 的第 1 步查完 ERP 的峰值后，再调 Supabase 限流。
-8. 回滚：把 `CAPTCHA_AUTH_ENABLED` 改为 `false` 后 Redeploy；或者在 Vercel 上直接 **Instant Rollback** 到上一个部署。Supabase 这边没有需要回滚的开关，因为根本没开。
+8. 回滚：**先关掉 hook 的注册票校验**，否则关掉门户开关后浏览器直连的注册会全部被拒。然后把 `CAPTCHA_AUTH_ENABLED` 改为 `false` 后 Redeploy，或者在 Vercel 上直接 **Instant Rollback** 到上一个部署。Supabase 的 captcha 本来就没开，那边不用回滚。

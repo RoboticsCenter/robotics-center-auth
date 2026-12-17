@@ -1,6 +1,6 @@
 # 门户注册加固：人机验证（Turnstile）+ 按 IP 限流
 
-写于 2026 Dec 17。适用于 my.roboticscenter.ai（本仓库）。开关：`CAPTCHA_AUTH_ENABLED`，默认关。
+写于 2026 Dec 17。适用于统一登录门户 **login.roboticscenter.ai**（本仓库）。注意：my.roboticscenter.ai 是 ERP 的客户门户，不是本仓库。开关：`CAPTCHA_AUTH_ENABLED`，默认关。
 
 ## 背景
 
@@ -48,7 +48,7 @@ anon/publishable key 是公开的。脚本可以不经过门户，直接 POST `h
 
 1. Cloudflare dashboard → 左侧 **Turnstile** → **Add widget**。
 2. Widget name：`RC portal auth`。
-3. Hostnames：`my.roboticscenter.ai`（只加门户）。
+3. Hostnames：`login.roboticscenter.ai`（只加门户；**不是** my.roboticscenter.ai。填错的话控件在门户上加载失败，开关一开所有注册都会失败）。
 4. Widget mode：**Managed**。Pre-clearance：不开。
 5. 创建后记下 **Site Key** 和 **Secret Key**。Secret 只放进 Vercel，不要贴到聊天、邮件或代码里。
 
@@ -101,7 +101,7 @@ Supabase → hynhx → **Authentication → Rate Limits**。先看当前值；�
 2. 做 (a)。
 3. 在 Preview 设测试 key 和开关，Redeploy 一个 preview，走一遍：注册（外部邮箱）→ 收确认邮件 → 点链接登录 → 重发确认 → 找回密码 → 密码登录。浏览器 Console 不能有 CSP 报错。
 4. Production 设好 `TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET_KEY`、`SIGNUP_TICKET_SECRET`，再设 `CAPTCHA_AUTH_ENABLED=true`，Redeploy。
-5. 在 my.roboticscenter.ai 重复第 3 步的测试，并从 www.roboticscenter.ai 点"登录"走一遍统一登录。在 Supabase → Authentication → Users 里打开刚注册的测试账号，raw user metadata 里应该有 `signup_ticket`（以 `v1.` 开头）。
+5. 在 login.roboticscenter.ai 重复第 3 步的测试，并从 www.roboticscenter.ai 点"登录"走一遍统一登录。在 Supabase → Authentication → Users 里打开刚注册的测试账号，raw user metadata 里应该有 `signup_ticket`（以 `v1.` 开头）。
 5b. 再让 hook 开始校验注册票（staff-gate-fix 的 PR，同一个 `SIGNUP_TICKET_SECRET` 存进 Vault）。打开后再测：门户注册成功；Google 新用户登录成功；ERP 员工登录链接和客户门户登录链接成功。任何一项失败就关掉 hook 的校验。
 6. 做 (b)。
 7. 按 (c) 的第 1 步查完 ERP 的峰值后，再调 Supabase 限流。

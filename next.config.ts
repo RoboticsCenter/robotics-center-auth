@@ -1,5 +1,6 @@
 import type { NextConfig } from "next";
 import { allowedOAuthRedirectUris } from "./lib/auth/oauth-allowlist.ts";
+import { TURNSTILE_ORIGIN, isCaptchaAuthEnabled } from "./lib/auth/captcha.ts";
 
 const isDevelopment = process.env.NODE_ENV !== "production";
 
@@ -31,13 +32,20 @@ function oauthFormActionOrigins(): string[] {
 
 const formActionSources = ["'self'", ...oauthFormActionOrigins()].join(" ");
 
+// CAPTCHA_AUTH_ENABLED (lib/auth/captcha.ts): the Turnstile script, its challenge iframe and its calls
+// come from challenges.cloudflare.com. Without these the widget is blocked and every sign-up fails. Flag
+// off: not one character of the policy changes. Read at build time, so flipping the flag needs a redeploy.
+const captchaOn = isCaptchaAuthEnabled();
+const captchaSource = captchaOn ? ` ${TURNSTILE_ORIGIN}` : "";
+
 const contentSecurityPolicy = [
   "default-src 'self'",
-  `script-src 'self' 'unsafe-inline'${isDevelopment ? " 'unsafe-eval'" : ""}`,
+  `script-src 'self' 'unsafe-inline'${isDevelopment ? " 'unsafe-eval'" : ""}${captchaSource}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "font-src 'self'",
-  `connect-src 'self' https://*.supabase.co${isDevelopment ? " ws: http:" : ""}`,
+  `connect-src 'self' https://*.supabase.co${isDevelopment ? " ws: http:" : ""}${captchaSource}`,
+  ...(captchaOn ? [`frame-src ${TURNSTILE_ORIGIN}`] : []),
   "frame-ancestors 'none'",
   "base-uri 'self'",
   `form-action ${formActionSources}`,

@@ -16,6 +16,8 @@ import {
   signupConfirmationResendParams,
 } from "@/lib/auth/resend-confirmation";
 import { stashPortalReturn } from "@/lib/auth/return-cookie";
+import { postAuthRoute } from "@/lib/auth/auth-route-client";
+import { useTurnstile } from "@/components/turnstile";
 
 type AuthMode = "signin" | "signup";
 type AuthAction = AuthMode | "resend";
@@ -41,6 +43,10 @@ function authErrorMessage(error: unknown, action: AuthAction): string {
         return "Enter a valid email address.";
       case "weak_password":
         return "Choose a stronger password with at least 8 characters.";
+      case "captcha_failed":
+        return "We couldn’t verify this request. Try again.";
+      case "captcha_unavailable":
+        return "Account creation is temporarily unavailable. Try again shortly.";
       case "signup_disabled":
       case "email_provider_disabled":
         return "New account creation is temporarily unavailable.";
@@ -63,9 +69,15 @@ function authErrorMessage(error: unknown, action: AuthAction): string {
 export function AuthPortal({
   initialMode = "signin",
   returnTo = "/launcher",
+  captcha,
 }: {
   initialMode?: AuthMode;
   returnTo?: string;
+  /**
+   * Present only with CAPTCHA_AUTH_ENABLED (lib/auth/captcha.ts): sign-up and resend then go through
+   * app/api/auth/* with a Turnstile token. Absent: Supabase is called from the browser, as before.
+   */
+  captcha?: { siteKey: string | null };
 }) {
   const [mode, setMode] = useState<AuthMode>(initialMode);
   const [showPassword, setShowPassword] = useState(false);
@@ -77,6 +89,8 @@ export function AuthPortal({
   const [resendCooldown, setResendCooldown] = useState(0);
   const formId = useId();
   const next = safePortalPath(returnTo);
+  // Sign-in has no captcha (its per-IP limit is Supabase's); only the sign-up tab loads the widget.
+  const turnstile = useTurnstile(mode === "signup" ? captcha?.siteKey : null);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -140,20 +154,33 @@ export function AuthPortal({
       const firstName = String(data.get("given-name") ?? "").trim();
       const lastName = String(data.get("family-name") ?? "").trim();
       stashPortalReturn(next);
-      const { data: signup, error: signupError } = await supabase.auth.signUp({
-        email,
-        password,
-        options: {
-          emailRedirectTo: `${window.location.origin}/auth/callback`,
-          data: {
-            first_name: firstName,
-            last_name: lastName,
-            full_name: `${firstName} ${lastName}`.trim(),
+      let sessionStarted: boolean;
+      if (captcha) {
+        const result = await postAuthRoute<{ session?: boolean }>("/api/auth/signup", {
+          email,
+          password,
+          firstName,
+          lastName,
+          captchaToken: await turnstile.getToken(),
+        });
+        sessionStarted = result.session === true;
+      } else {
+        const { data: signup, error: signupError } = await supabase.auth.signUp({
+          email,
+          password,
+          options: {
+            emailRedirectTo: `${window.location.origin}/auth/callback`,
+            data: {
+              first_name: firstName,
+              last_name: lastName,
+              full_name: `${firstName} ${lastName}`.trim(),
+            },
           },
-        },
-      });
-      if (signupError) throw signupError;
-      if (signup.session) {
+        });
+        if (signupError) throw signupError;
+        sessionStarted = Boolean(signup.session);
+      }
+      if (sessionStarted) {
         finish();
         return;
       }
@@ -177,11 +204,18 @@ export function AuthPortal({
     setError("");
     try {
       stashPortalReturn(next);
-      const supabase = createBrowserSupabaseClient();
-      const { error: resendError } = await supabase.auth.resend(
-        signupConfirmationResendParams(signupEmail, window.location.origin),
-      );
-      if (resendError) throw resendError;
+      if (captcha) {
+        await postAuthRoute("/api/auth/resend", {
+          email: signupEmail,
+          captchaToken: await turnstile.getToken(),
+        });
+      } else {
+        const supabase = createBrowserSupabaseClient();
+        const { error: resendError } = await supabase.auth.resend(
+          signupConfirmationResendParams(signupEmail, window.location.origin),
+        );
+        if (resendError) throw resendError;
+      }
       setResendCooldown(CONFIRMATION_RESEND_COOLDOWN_SECONDS);
       setNotice(
         "If this email can be confirmed, another confirmation link is on the way. Check your inbox and spam folder, then use the newest link.",
@@ -373,6 +407,8 @@ export function AuthPortal({
                 .
               </p>
             )}
+
+            {turnstile.slot}
 
             <button
               className="primary-button"

@@ -89,6 +89,19 @@ export function allowedReturnOrigins(): Set<string> {
   return new Set([...DEFAULT_RETURN_ORIGINS, ...configured]);
 }
 
+/**
+ * True when the visit came from one of our own websites: the same list that
+ * guards return_to. A missing, "null" or unreadable Referer is not ours.
+ */
+export function isOwnSiteReferrer(value: string | null | undefined): boolean {
+  if (!value) return false;
+  try {
+    return allowedReturnOrigins().has(new URL(value).origin);
+  } catch {
+    return false;
+  }
+}
+
 export function safeExternalReturnUrl(
   value: string | null | undefined,
   fallback: string,

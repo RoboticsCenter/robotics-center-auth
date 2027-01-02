@@ -3,6 +3,16 @@ import { safeExternalReturnUrl } from "@/lib/auth/redirects";
 import { hasSameOrigin } from "@/lib/auth/request";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 
+/** An expired or already ended session has nothing left to revoke. */
+function isAlreadySignedOut(error: { name?: string; code?: string } | null): boolean {
+  return (
+    error?.name === "AuthSessionMissingError" ||
+    ["refresh_token_not_found", "session_not_found", "session_expired"].includes(
+      error?.code ?? "",
+    )
+  );
+}
+
 export async function POST(request: Request) {
   const requestUrl = new URL(request.url);
   if (!hasSameOrigin(request)) {
@@ -15,17 +25,24 @@ export async function POST(request: Request) {
     `${requestUrl.origin}/`,
   );
   const responseHeaders = new Headers();
-  const supabase = await createServerSupabaseClient(responseHeaders);
-  const { error } = await supabase.auth.signOut({ scope: "global" });
-
-  if (error) {
-    return NextResponse.json(
-      { error: "Sign out failed" },
-      { status: 502, headers: responseHeaders },
-    );
+  let failed: boolean;
+  try {
+    const supabase = await createServerSupabaseClient(responseHeaders);
+    const { error } = await supabase.auth.signOut({ scope: "global" });
+    failed = Boolean(error) && !isAlreadySignedOut(error);
+  } catch {
+    failed = true;
   }
 
-  return NextResponse.redirect(target, {
+  // A page with a retry, never raw JSON: the visitor came here by a form.
+  let destination = target;
+  if (failed) {
+    destination = new URL("/logout", requestUrl.origin);
+    destination.searchParams.set("error", "failed");
+    destination.searchParams.set("return_to", target.href);
+  }
+
+  return NextResponse.redirect(destination, {
     status: 303,
     headers: responseHeaders,
   });
